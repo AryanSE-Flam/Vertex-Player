@@ -14,13 +14,16 @@
 
 // Full-view quad from gl_VertexID (triangle strip of 4), scaled to keep the picture's
 // aspect ratio. `uv` is in picture space: (0,0) is the top-left of the visible picture.
+// vs_cell crops one variant out of a quadrant-packed frame, as the web player's uCell:
+// uv * cell.xy + cell.zw, normalised to the colour part of the picture.
 static const char *VS_SRC =
     "#version 300 es\n"
     "uniform vec4 vs_rect;\n" // xy: scale of the quad in clip space
+    "uniform vec4 vs_cell;\n"
     "out vec2 uv;\n"
     "void main() {\n"
     "    vec2 p = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n"
-    "    uv = vec2(p.x, 1.0 - p.y);\n"
+    "    uv = vec2(p.x, 1.0 - p.y) * vs_cell.xy + vs_cell.zw;\n"
     "    gl_Position = vec4((p * 2.0 - 1.0) * vs_rect.xy, 0.0, 1.0);\n"
     "}\n";
 
@@ -58,6 +61,7 @@ static const char *FS_SRC =
 
 typedef struct vs_uniforms {
     float rect[4];
+    float cell[4];
 } vs_uniforms;
 
 typedef struct fs_uniforms {
@@ -191,7 +195,10 @@ uint32_t renderer_init(void) {
         .uniform_blocks[0] = {
             .stage = SG_SHADERSTAGE_VERTEX,
             .size = sizeof(vs_uniforms),
-            .glsl_uniforms[0] = {.type = SG_UNIFORMTYPE_FLOAT4, .glsl_name = "vs_rect"},
+            .glsl_uniforms = {
+                [0] = {.type = SG_UNIFORMTYPE_FLOAT4, .glsl_name = "vs_rect"},
+                [1] = {.type = SG_UNIFORMTYPE_FLOAT4, .glsl_name = "vs_cell"},
+            },
         },
         .uniform_blocks[1] = {
             .stage = SG_SHADERSTAGE_FRAGMENT,
@@ -283,10 +290,22 @@ void renderer_draw(const renderer_frame *frame) {
     });
 
     if (frame->has_picture && frame->picture_width > 0 && frame->picture_height > 0) {
-        float visible_h = frame->has_alpha ? frame->picture_height * 0.5f : (float)frame->picture_height;
-        float picture_aspect = (float)frame->picture_width / visible_h;
+        float grid_w = (float)frame->picture_width;
+        float grid_h = frame->has_alpha ? frame->picture_height * 0.5f : (float)frame->picture_height;
+        int cells = frame->quad ? 2 : 1;
+        float cell_w = grid_w / cells, cell_h = grid_h / cells;
+        float picture_aspect = cell_w / cell_h;
         float view_aspect = (float)g_renderer.width / (float)g_renderer.height;
-        vs_uniforms vs = {.rect = {1.0f, 1.0f, 0.0f, 0.0f}};
+        vs_uniforms vs = {.rect = {1.0f, 1.0f, 0.0f, 0.0f}, .cell = {1.0f, 1.0f, 0.0f, 0.0f}};
+        if (frame->quad) {
+            // Variant 0 (top-left cell), inset half a texel so filtering never reaches the
+            // neighbouring variant: the web player's updateCellUV with G = 0.5.
+            const float g = 0.5f;
+            vs.cell[0] = (cell_w - 2.0f * g) / grid_w;
+            vs.cell[1] = (cell_h - 2.0f * g) / grid_h;
+            vs.cell[2] = g / grid_w;
+            vs.cell[3] = g / grid_h;
+        }
         if (picture_aspect > view_aspect) {
             vs.rect[1] = view_aspect / picture_aspect;
         } else {

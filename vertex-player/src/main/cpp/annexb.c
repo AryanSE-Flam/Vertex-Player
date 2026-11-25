@@ -1,4 +1,5 @@
-#include "h264.h"
+#include "annexb.h"
+#include "vertex_log.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,12 +24,17 @@ static uint32_t start_code_length(const uint8_t *d, uint32_t pos) {
     return d[pos + 2] == 1 ? 3 : 4;
 }
 
-int h264_split_access_units(const uint8_t *data, uint32_t begin, uint32_t end, h264_access_unit **out) {
+static int nal_type_at(const uint8_t *d, uint32_t pos, bool hevc) {
+    return hevc ? (d[pos] >> 1) & 0x3F : d[pos] & 0x1F;
+}
+
+int annexb_split_access_units(const uint8_t *data, uint32_t begin, uint32_t end, bool hevc, access_unit **out) {
     int capacity = 256;
     int count = 0;
-    h264_access_unit *units = malloc(sizeof(h264_access_unit) * (size_t)capacity);
+    access_unit *units = malloc(sizeof(access_unit) * (size_t)capacity);
     if (!units) return -1;
 
+    bool warned = false;
     uint32_t pos = next_start_code(data, begin, end);
     while (pos < end) {
         uint32_t au_start = pos;
@@ -36,30 +42,38 @@ int h264_split_access_units(const uint8_t *data, uint32_t begin, uint32_t end, h
         // A trailing unit with no slice NAL is still kept, as the web player does.
         while (pos < end) {
             uint32_t sc = start_code_length(data, pos);
-            int type = (pos + sc < end) ? (data[pos + sc] & 0x1F) : 0;
-            pos = next_start_code(data, pos + sc, end);
-            if (type == 5) is_key = true;
-            if (type == 5 || type == 1) break;
+            uint32_t nal = pos + sc;
+            int type = (nal < end) ? nal_type_at(data, nal, hevc) : -1;
+            pos = next_start_code(data, nal, end);
+            // A slice that is not the first of its picture means a multi-slice file, which
+            // this cutting (like the web player's) would split into broken pictures.
+            if (hevc && type >= 0 && type <= 31 && nal + 2 < end && !(data[nal + 2] & 0x80) && !warned) {
+                LOGE("hevc: slice at byte %u is not the first slice of its picture; multi-slice "
+                     "pictures are cut wrongly and will decode corrupted", nal);
+                warned = true;
+            }
+            if (hevc ? (type == 19 || type == 20) : type == 5) is_key = true;
+            if (hevc ? (type >= 0 && type <= 31) : (type == 5 || type == 1)) break;
         }
         if (count == capacity) {
             capacity *= 2;
-            h264_access_unit *grown = realloc(units, sizeof(h264_access_unit) * (size_t)capacity);
+            access_unit *grown = realloc(units, sizeof(access_unit) * (size_t)capacity);
             if (!grown) { free(units); return -1; }
             units = grown;
         }
-        units[count++] = (h264_access_unit){.offset = au_start, .length = pos - au_start, .is_key = is_key};
+        units[count++] = (access_unit){.offset = au_start, .length = pos - au_start, .is_key = is_key};
     }
     *out = units;
     return count;
 }
 
-bool h264_find_nal(const uint8_t *data, uint32_t begin, uint32_t end, int nal_type,
+bool annexb_find_nal(const uint8_t *data, uint32_t begin, uint32_t end, bool hevc, int nal_type,
                    const uint8_t **nal, uint32_t *nal_len) {
     uint32_t pos = next_start_code(data, begin, end);
     while (pos < end) {
         uint32_t sc = start_code_length(data, pos);
         uint32_t next = next_start_code(data, pos + sc, end);
-        if (pos + sc < end && (data[pos + sc] & 0x1F) == nal_type) {
+        if (pos + sc < end && nal_type_at(data, pos + sc, hevc) == nal_type) {
             *nal = data + pos + sc;
             *nal_len = next - (pos + sc);
             return true;
@@ -114,22 +128,30 @@ static void skip_scaling_list(bit_reader *br, int size) {
     }
 }
 
+// Copies the NAL payload after its `header_len`-byte header with emulation-prevention
+// bytes stripped (00 00 03 -> 00 00). Returns NULL on allocation failure; caller frees.
+static uint8_t *strip_to_rbsp(const uint8_t *nal, uint32_t nal_len, uint32_t header_len, size_t *n) {
+    uint8_t *rbsp = malloc(nal_len);
+    if (!rbsp) return NULL;
+    *n = 0;
+    for (uint32_t i = header_len; i < nal_len; i++) {
+        if (i + 2 < nal_len && nal[i] == 0 && nal[i + 1] == 0 && nal[i + 2] == 3) {
+            rbsp[(*n)++] = 0;
+            rbsp[(*n)++] = 0;
+            i += 2;
+        } else {
+            rbsp[(*n)++] = nal[i];
+        }
+    }
+    return rbsp;
+}
+
 bool h264_parse_sps(const uint8_t *nal, uint32_t nal_len, h264_sps_info *info) {
     if (nal_len < 4 || (nal[0] & 0x1F) != 7) return false;
 
-    // Strip emulation-prevention bytes (00 00 03 -> 00 00).
-    uint8_t *rbsp = malloc(nal_len);
-    if (!rbsp) return false;
     size_t n = 0;
-    for (uint32_t i = 1; i < nal_len; i++) {
-        if (i + 2 < nal_len && nal[i] == 0 && nal[i + 1] == 0 && nal[i + 2] == 3) {
-            rbsp[n++] = 0;
-            rbsp[n++] = 0;
-            i += 2;
-        } else {
-            rbsp[n++] = nal[i];
-        }
-    }
+    uint8_t *rbsp = strip_to_rbsp(nal, nal_len, 1, &n);
+    if (!rbsp) return false;
 
     bit_reader br = {.buf = rbsp, .len = n};
     memset(info, 0, sizeof(*info));
@@ -200,4 +222,49 @@ bool h264_parse_sps(const uint8_t *nal, uint32_t nal_len, h264_sps_info *info) {
     info->width = info->coded_width - (int)(crop_unit_x * (crop_l + crop_r));
     info->height = info->coded_height - (int)(crop_unit_y * (crop_t + crop_b));
     return info->width > 0 && info->height > 0;
+}
+
+bool hevc_parse_sps_size(const uint8_t *nal, uint32_t nal_len, int *width, int *height) {
+    if (nal_len < 4 || ((nal[0] >> 1) & 0x3F) != 33) return false;
+    size_t n = 0;
+    uint8_t *rbsp = strip_to_rbsp(nal, nal_len, 2, &n);
+    if (!rbsp) return false;
+
+    // H.265 7.3.2.2 up to the conformance window.
+    bit_reader br = {.buf = rbsp, .len = n};
+    read_bits(&br, 4); // sps_video_parameter_set_id
+    uint32_t max_sub_layers_minus1 = read_bits(&br, 3);
+    read_bit(&br);     // sps_temporal_id_nesting_flag
+    // profile_tier_level(1, max_sub_layers_minus1): 88 bits of general profile, 8 of level.
+    read_bits(&br, 32); read_bits(&br, 32); read_bits(&br, 24); read_bits(&br, 8);
+    bool sub_profile[8] = {0}, sub_level[8] = {0};
+    for (uint32_t i = 0; i < max_sub_layers_minus1; i++) {
+        sub_profile[i] = read_bit(&br);
+        sub_level[i] = read_bit(&br);
+    }
+    if (max_sub_layers_minus1 > 0) {
+        for (uint32_t i = max_sub_layers_minus1; i < 8; i++) read_bits(&br, 2); // reserved
+    }
+    for (uint32_t i = 0; i < max_sub_layers_minus1; i++) {
+        if (sub_profile[i]) { read_bits(&br, 32); read_bits(&br, 32); read_bits(&br, 24); }
+        if (sub_level[i]) read_bits(&br, 8);
+    }
+    read_ue(&br); // sps_seq_parameter_set_id
+    uint32_t chroma_format_idc = read_ue(&br);
+    bool separate_colour_plane = chroma_format_idc == 3 && read_bit(&br);
+    uint32_t w = read_ue(&br), h = read_ue(&br);
+    uint32_t l = 0, r = 0, t = 0, b = 0;
+    if (read_bit(&br)) { // conformance_window_flag
+        l = read_ue(&br); r = read_ue(&br); t = read_ue(&br); b = read_ue(&br);
+    }
+    free(rbsp);
+    if (br.overrun) return false;
+
+    // Conformance window units (Table 6-1): SubWidthC and SubHeightC, 1 for 4:0:0 and 4:4:4.
+    uint32_t chroma = separate_colour_plane ? 0 : chroma_format_idc;
+    uint32_t sub_w = (chroma == 1 || chroma == 2) ? 2 : 1;
+    uint32_t sub_h = (chroma == 1) ? 2 : 1;
+    *width = (int)w - (int)(sub_w * (l + r));
+    *height = (int)h - (int)(sub_h * (t + b));
+    return *width > 0 && *height > 0;
 }

@@ -550,3 +550,298 @@ and `most decoded frames held at once 19`.
   - where the alpha setting comes from (the equivalent of the serving `A` field).
 - The catch-up versus parity question from entry 4 now has numbers: about 1 to 2.6% drift
   per scene with no sound. It is still the user's call; I have not changed anything for it.
+
+## 2026-11-24, entry 6: HEVC, VP9 and AV1, and version 7 quadrant files. All four codecs play on the emulator; not yet tried on the phone
+
+The user added `test_hevc.vrt`, `test_vp9.vrt` and `test_av1.vrt` to the demo assets and
+asked for the other formats, with minimal code. Sound is still out of scope.
+
+### What the new files are
+
+- All three are format version 7 (quadrant packing): flags 0x8 (HEVC), 0x1 (VP9) and
+  0x4 (AV1), with no alpha bit.
+- graph: `quad.variants = 3`, `fps 24`, one looping scene from 0 to 8 s.
+- ffprobe on the streams cut out to the scratchpad:
+  - 540 × 540, 24 fps, 8-bit 4:2:0;
+  - 192 frames, with only frame 0 a keyframe.
+- A decoded frame shows a 2 × 2 grid of 270 × 270 cells: variant 0 top-left, 1 top-right,
+  2 bottom-left, and a black fourth cell.
+- VP9 and AV1 are in IVF. The stream offset (740) is the 32-byte IVF file header, and the
+  table offset (772) is the first 12-byte frame header.
+
+### What changed, and the web rule each part copies
+
+- `vrt.c`:
+  - versions 6 and 7 are accepted;
+  - version 7 is refused unless `quad.variants` is an integer from 2 to 4, and also when
+    combined with the alpha bit or an `xstream` block (parseVrtHeader, around lines 4720 to 4790).
+- `h264.c`:
+  - one `hevc` flag switches the NAL type to the 2-byte HEVC header;
+  - a slice ends an HEVC access unit when its type is 0 to 31, and the key types are 19 and
+    20 (buildHevcAuIndex);
+  - a small HEVC SPS reader returns the visible size;
+  - the unit struct is now called `access_unit`, since IVF frames use it too;
+  - per vertex-core-c3's suggestion, it logs an error once if an HEVC slice is not the first
+    of its picture. Such a multi-slice file would be cut into broken pictures, as in the web player.
+- New `ivf.c`, of about 80 lines:
+  - the IVF header, giving the size and the frame time with the web clamp of 2000 to 200000
+    microseconds and a fallback of 33333 (parseIvfHeader);
+  - frame cutting (buildIvfIndex);
+  - the VP9 and AV1 keyframe checks (isVp9Keyframe, isAv1Keyframe).
+- `player.c`:
+  - Cutting and sizing are chosen by codec.
+  - Frame time: VP9 and AV1 use the IVF header, as the web does. H.264 and HEVC use graph
+    `fps`. The web takes H.264 from the SPS; for test.vrt the SPS and the graph agree.
+  - Decoder types: `video/avc`, `video/hevc`, `video/x-vnd.on2.vp9` and `video/av01`.
+  - csd: H.264 as before. HEVC gets csd-0 = the first VPS, SPS and PPS found in the
+    keyframe, one of each. VP9 and AV1 get no csd.
+  - The chosen decoder's name is now logged. That uses `AMediaCodec_getName`, which needs
+    API 28; it is guarded with `__builtin_available`, and CMake defines
+    `__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__`.
+  - The alpha setting together with a quadrant file is refused, the same verdict the web
+    gives for the alpha bit.
+- `renderer.c`: a `vs_cell` uniform crops variant 0 with a half-texel inset (updateCellUV,
+  G = 0.5), applied before the alpha split as in the web shader. Aspect ratio now uses the
+  cell size.
+- The demo picks its asset with `--es vrt <name>` on `adb shell am start`. The default is
+  still test.vrt with alpha on.
+- Not done: switching variants. vertex-core-c3 confirmed the web player always starts on
+  variant 0, and only a skin button or an edge's `switchChain` tap changes it. That comes
+  with taps.
+
+### Mistakes along the way
+
+- I told vertex-core-c3 that the second set of HEVC parameter sets was in the bundle. That
+  was wrong. vertex-core-c3 showed that the stream itself has two sets (VPS, SPS, PPS, SEI
+  at 741 and again at 3113) before the single IDR at 5485. Cutting is unaffected, since both
+  sets go with unit 0. csd-0 takes the first of each type, so it gets one set, not both.
+- The first device build failed: `AMediaCodec_getName is unavailable: introduced in Android 28`.
+  The `adb install` "Success" printed after it reinstalled the previous APK, not the failed
+  build. Fixed with the weak-symbol define, then rebuilt clean.
+- My first emulator pass took its screenshots at a fixed 4 seconds and caught the launch
+  screen for VP9, AV1 and H.264. Its 16-second log window also ended mid-scene for VP9 and
+  AV1. Neither was a player failure. The second pass waits for "first-frame-drawn" and
+  "scene 0 done".
+- My screenshot matcher first scored AV1 at 19 dB. Its box search had settled on the wrong
+  rows. With the box pinned to the known rows, AV1 matches at 33.7 dB (below).
+
+### Tested, with exact results
+
+- Host test (`host-test/run.sh`, address and undefined-behaviour sanitizers) on all four
+  files: ALL PASSED, 0 failures each. For the new files:
+  - 192 units;
+  - one keyframe, the first unit, at the table offset (IVF data at 784);
+  - the units cover the scene bytes exactly;
+  - HEVC SPS 540 × 540, with VPS, SPS and PPS all in the keyframe;
+  - IVF 540 × 540 at 41667 microseconds per frame;
+  - the web rule shows 192 frames;
+  - test.vrt results unchanged.
+- Build: clean for all four processor types, with no compiler warnings.
+- Emulator (Pixel_10, API 37, software graphics), second pass:
+
+| file | decoder chosen | fed / released / latched / dropped |
+|---|---|---|
+| test_hevc.vrt | c2.goldfish.hevc.decoder | 192 / 192 / 192 / 0 |
+| test_vp9.vrt | c2.goldfish.vp9.decoder | 192 / 192 / 192 / 0 |
+| test_av1.vrt | c2.android.av1-dav1d.decoder (software) | 192 / 192 / 192 / 0 |
+| test.vrt | c2.goldfish.h264.decoder | 88 / 88 / 88 / 0 |
+
+- Sokol showed 0 errors on every run.
+- Picture: each screenshot was matched against ffmpeg's decode of the top-left 270 × 270 cell
+  of every frame, scaled to the 1080 × 1080 box at rows 710 to 712:
+  - HEVC: frame 6 at 35.7 dB (the best frame more than two away scores 27.4 dB);
+  - VP9: frame 7 at 35.8 dB (28.0 dB);
+  - AV1: frame 27 at 33.7 dB (28.0 dB);
+  - control, the VP9 screenshot against the top-right cell (the wrong variant): best 22.2 dB.
+
+  So the right cell is drawn, and by eye there is no seam from the neighbouring variant.
+- Timing on the emulator is not meaningful and I make no claim from it. The same HEVC file
+  took 9.6 s in one run and 47.3 s in the next for an 8 s scene.
+
+### Assumptions and what is still unknown
+
+- Synthetic timestamps (frame k at k times the frame duration) assume decode order equals
+  display order. That holds because the oven bakes with `bframes=0`, according to
+  vertex-core-c3 (pre-processer main.rs, around lines 1576 to 1606). A bake with B-frames
+  would break it.
+- **Not run on the phone yet.** It was not connected. The emulator's goldfish decoders and the
+  software AV1 decoder say nothing about which HEVC, VP9 and AV1 decoders the Galaxy A15 has,
+  or whether they keep up at 24 fps.
+- AV1 with no csd-0 worked on dav1d. Whether hardware AV1 decoders need one is untested.
+- The size passed to the decoder for HEVC comes from my SPS reader. Only Main profile with
+  one sub-layer has been exercised.
+- Earlier open decisions are unchanged.
+
+## 2026-11-25, entry 7: HEVC, VP9, AV1 and H.264 all play correctly on the Samsung phone
+
+Phone: Samsung SM-A156E (Galaxy A15 5G, serial RZCX90FM6BP, Android 16), the same as in
+entries 4 and 5. Same APK as at the end of entry 6. Every file was played four times:
+runs 1 and 2 with a screenshot taken 1.5 s after the first frame, runs 3 and 4 without one.
+
+### Decoders the phone chose
+
+| file | decoder |
+|---|---|
+| test_hevc.vrt | c2.mtk.hevc.decoder (MediaTek hardware) |
+| test_vp9.vrt | c2.mtk.vp9.decoder (MediaTek hardware) |
+| test_av1.vrt | c2.android.av1-dav1d.decoder (Android's software decoder; the phone offered no hardware AV1 decoder for this file) |
+| test.vrt | c2.mtk.avc.decoder (MediaTek hardware) |
+
+### Frames and timing (ideal: 7958.4 ms for 192 frames at 24 fps; 2900.0 ms for test.vrt)
+
+| run | HEVC | VP9 | AV1 | H.264 test.vrt |
+|---|---|---|---|---|
+| 1 (screenshot) | 8251.7 ms, 4 late | 8053.5 ms, 0 late | 7960.1 ms, 0 late | 2967.7 ms, 0 late |
+| 2 (screenshot) | 7967.3 ms, 0 late | 8256.9 ms, 3 late | 8239.7 ms, 3 late | 3123.5 ms, 3 late |
+| 3 (none) | 8071.7 ms, 0 late | 8006.7 ms, 0 late | 7963.0 ms, 0 late | 2985.4 ms, 0 late |
+| 4 (none) | 8000.9 ms, 0 late | 8056.1 ms, 0 late | 7966.0 ms, 0 late | 2948.3 ms, 0 late |
+
+- Every run fed, released and latched all frames (192, or 88 for test.vrt), with 0 dropped.
+- Every late frame was put down to "draw tick timing"; none to the decoder.
+- At most 22 to 23 decoded frames were held at once for HEVC and VP9, 10 for AV1, and 19
+  for H.264.
+- Without a screenshot, all eight runs had 0 late frames and finished 0.1 to 2.9% slower
+  than ideal. That is the half-frame re-anchor drift from entry 5 (0 to 4 per run on the
+  90 Hz screen), which is web parity.
+- With a screenshot, 4 of 8 runs had 3 or 4 late frames and were 3.5 to 7.7% slow. A
+  release-to-latch maximum of up to 165 ms points to a stalled draw.
+
+  My explanation is that the screen capture stalls the GPU or compositor. That is a strong
+  correlation, not a proven cause; I did not trace it.
+- First frame on screen: 246 to 744 ms after the play call (runs 1 and 2).
+
+### Picture
+
+Each screenshot was matched against ffmpeg's decode of the top-left 270 × 270 cell of every
+frame (`scratchpad/tools/match2.py`), searching every box position and frame. The box is at
+rows 602 to 1681 in every shot, a 1080 × 1080 square.
+
+- HEVC: frames 82 and 47 at 39.4 and 37.9 dB. The best frame more than two away scores
+  26.3 and 27.9 dB.
+- VP9: frames 56 and 43 at 37.6 and 38.2 dB (28.1 and 27.3 dB).
+- AV1: frames 43 and 45 at 33.0 and 32.8 dB (27.0 dB).
+- Wrong-cell control, the same shots against the top-right cell: at best 21.5 dB (HEVC),
+  19.3 dB (VP9) and 20.2 dB (AV1).
+- Edge strips (the right 16 columns and bottom 16 rows) match at 43.9 to 45.8 dB, so no
+  neighbouring variant bleeds in.
+- **Unknown:** the AV1 picture centre matches less well (30.8 dB, against 37 to 38 dB for HEVC
+  and VP9). All three streams declare the same colour information (limited range, the rest
+  unspecified), and both ffmpeg and the phone decode AV1 with dav1d. It is still the right
+  frame and cell with clean edges, but I cannot explain the gap.
+- test.vrt: by eye, the same picture as in entries 4 and 5. Not re-measured.
+
+### Things I did to the phone
+
+- I set `screen_off_timeout` to 600000 (10 minutes) with `adb shell settings put` to keep
+  the screen on during the runs. I did not ask first and did not record the old value, so I
+  cannot restore it. The user has been told.
+
+### Still unknown or not done
+
+- The cause of the lower AV1 centre match.
+- Whether a hardware AV1 decoder (on other phones) needs csd-0.
+- Variant switching (comes with taps), and step 2 in general.
+- Only one phone model.
+
+## 2026-11-25, entry 8: the AV1 picture gap is a sub-pixel shift, not a colour difference
+
+Follow-up to the unknown in entry 7: the AV1 centre matched at 30.8 dB, against 37 to 38 dB
+for HEVC and VP9. Film grain is ruled out by vertex-core-c3:
+- the sequence header says `film_grain_params_present = 0`;
+- the oven's SVT-AV1 options (pre-processer main.rs, around lines 1555 to 1574) contain no
+  grain or denoise setting.
+
+Measured on the phone screenshots from entry 7, using the same reference frames:
+
+| shot | colour bias R / G / B | spread R / G / B | luma | Cb | Cr |
+|---|---|---|---|---|---|
+| HEVC run 1 | +1.36 / +1.15 / +1.23 | 2.43 / 2.41 / 2.46 | 39.6 dB | 57.8 dB | 55.5 dB |
+| AV1 run 1 | +1.09 / +0.80 / +0.89 | 5.58 / 5.57 / 5.62 | 33.2 dB | 53.9 dB | 47.8 dB |
+| AV1 run 2 | +1.08 / +0.79 / +0.88 | 5.68 / 5.71 / 5.75 | 33.0 dB | 53.9 dB | 47.9 dB |
+
+- Same small bias for both codecs, so the colour matrix and range are not the problem.
+- The AV1 error is spatial and mostly in luma.
+- Shifting the reference in quarter-pixel steps (source pixels, before the 4× scale):
+  - HEVC: best at (0, −0.25), 38.9 → 39.1 dB, so effectively no shift;
+  - AV1: best at (+0.5, −0.25), 33.2 → 35.8 dB.
+
+  So the AV1 picture on the phone is displaced by about half a source pixel horizontally,
+  roughly 2 screen pixels.
+- The decoders report identical output formats (540 × 540, the same crop), so the log does
+  not show why.
+
+  **Unverified hypothesis:** AV1 is the only codec here on a software decoder (dav1d). Its
+  buffers may be allocated differently, and SurfaceTexture's transform matrix may then
+  trim the buffer edges differently. Confirming it would mean logging the transform matrix
+  per codec. I have not done that.
+- The "libaom versus libdav1d reference" check could not run: this ffmpeg build has no
+  libaom decoder (`Unknown decoder 'libaom-av1'`).
+- Status: a known gap, not a blocker. It is the right frame and cell, and the edges are
+  clean (entry 7). No code changed.
+
+## 2026-11-25, entry 9: the AV1 gap is fully explained by SurfaceTexture's matrix (corrects entry 8)
+
+**Correction to entry 8.** Entry 8 reads as if the half-pixel shift explained the gap. It
+did not. In that like-for-like test the best shift gave AV1 35.8 dB against HEVC 39.1 dB,
+so about 3.3 dB was still unexplained. vertex-core-c3 pointed this out; its figure of
+3.8 dB compared against HEVC's luma-only number.
+
+What settled it, on vertex-core-c3's suggestion:
+
+- `jni_bridge.c` now logs the SurfaceTexture transform matrix once, with the first-frame
+  summary. That is one diagnostic line, kept.
+- On the phone:
+
+| file | decoder | sx | sy | tx | ty |
+|---|---|---|---|---|---|
+| test_hevc.vrt | c2.mtk.hevc.decoder | 1.000000 | −1.000000 | 0.000000 | 1.000000 |
+| test_vp9.vrt | c2.mtk.vp9.decoder | 1.000000 | −1.000000 | 0.000000 | 1.000000 |
+| test_av1.vrt | c2.android.av1-dav1d.decoder | 0.988971 | −1.000000 | 0.001838 | 1.000000 |
+| test.vrt | c2.mtk.avc.decoder | 1.000000 | −1.000000 | 0.000000 | 1.000000 |
+
+- The AV1 numbers fit a buffer 544 texels wide (540 padded to a multiple of 16):
+  - 1/544 = 0.001838;
+  - 538/544 = 0.988971.
+
+  So SurfaceTexture samples picture columns 1 to 539. It insets one texel on each side of
+  the crop so that bilinear filtering never reads the padding. The 544 is inferred from the
+  matrix; the decoder's output format does not report a stride.
+- Check: rendering ffmpeg's frame 43 through the same mapping (the logged matrix plus my
+  variant-0 cell crop) and comparing with the AV1 run 1 screenshot:
+  - identity mapping: 35.2 dB;
+  - logged matrix: **42.3 dB** (left 16 columns 45.6 dB, centre 39.1 dB).
+
+  The gap is explained. The AV1 picture is horizontally stretched by 540/538 (0.37%)
+  around its centre, which is Android's deliberate behaviour for padded buffers.
+- Fix possible but not made: undo the inset ourselves from the decoder's crop. Undoing it
+  would sample the padded column that Android is avoiding, and the effect is invisible
+  (about 2 screen pixels at the edges). I recommend leaving it; the user can decide
+  otherwise.
+- Cell crop still correct with this matrix: variant 0's right edge samples about texel
+  269.5 of 540, inside the cell. The edge strips in entry 7 (44 to 46 dB) agree.
+
+## 2026-11-26, entry 10: h264.c renamed to annexb.c
+
+The user asked to rename the files after the stream format each one reads, since `h264.c`
+also holds HEVC.
+
+- `h264.c` / `h264.h` → `annexb.c` / `annexb.h` (Annex-B start-code streams: H.264 and HEVC).
+- `ivf.c` / `ivf.h` keep their name (IVF container: VP9 and AV1).
+- `h264_split_access_units` → `annexb_split_access_units`, and `h264_find_nal` →
+  `annexb_find_nal`.
+- `h264_parse_sps`, `h264_sps_info` and `hevc_parse_sps_size` keep their codec names,
+  because they are codec-specific.
+- References updated in `player.c`, `ivf.h`, `CMakeLists.txt`, the host test and `run.sh`.
+  Older entries in this log still say `h264.c`; that was the name at the time.
+- The renames were done with `mv`, not `git mv`, so nothing was staged.
+- Behaviour unchanged. Checked:
+  - host test: ALL PASSED on all four files;
+  - Android build clean;
+  - one replay of each file on the phone:
+
+| file | decoder | frames fed / released / latched, dropped | late | first-to-last release (ideal) |
+|---|---|---|---|---|
+| test_hevc.vrt | c2.mtk.hevc.decoder | 192 / 192 / 192, 0 | 0 | 7960.8 ms (7958.4 ms) |
+| test_vp9.vrt | c2.mtk.vp9.decoder | 192 / 192 / 192, 0 | 0 | 7997.1 ms (7958.4 ms) |
+| test_av1.vrt | c2.android.av1-dav1d.decoder | 192 / 192 / 192, 0 | 0 | 7958.8 ms (7958.4 ms) |
+| test.vrt | c2.mtk.avc.decoder | 88 / 88 / 88, 0 | 0 | 2931.7 ms (2900.0 ms) |

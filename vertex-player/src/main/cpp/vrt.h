@@ -8,10 +8,10 @@
 #include <stdint.h>
 
 // Reader for the .vrt header. Mirrors parseVrtHeader in the web player
-// (vertex-player/packages/player-core/src/VertexPlayer.ts), version 6 layout only:
+// (vertex-player/packages/player-core/src/VertexPlayer.ts), versions 6 and 7:
 //
 //   [4]  magic "VRT!"
-//   [4]  version (6)
+//   [4]  version (6 or 7)
 //   [4]  flags   (bit0 vp9, bit1 alpha, bit2 av1, bit3 hevc; no codec bit = h264)
 //   [4]  bundleOffset   (where the trailing preview-picture bundle starts)
 //   [4]  jsonLen
@@ -20,8 +20,13 @@
 //   [lutCount x 8] table of contents: (scene index u32, file offset u32)
 //   [...] video stream, then the preview-picture bundle
 //
-// All integers are little-endian. Version 7 has the same bytes but promises a packed 2x2
-// grid of variants, which this port does not draw yet, so it is refused on purpose.
+// All integers are little-endian. Version 7 has the same bytes but promises that every
+// coded frame is a 2x2 grid of variants (graph "quad": {"variants": 2..4}); variant q is
+// in column q % 2, row q / 2. Like the web player, a version 7 file without a valid
+// "quad" block, with the alpha bit, or with an "xstream" block is refused.
+//
+// For VP9 and AV1 the stream is IVF: stream_offset points at the 32-byte IVF file header
+// and every table offset points at a 12-byte IVF frame header.
 
 typedef enum vrt_codec {
     VRT_CODEC_H264,
@@ -60,6 +65,7 @@ typedef struct vrt_header {
     uint32_t bundle_offset;
     uint32_t stream_offset; // first byte after the table of contents
     double fps;             // graph "fps", 0 when absent
+    int quad_variants;      // version 7: variants packed in the 2x2 grid (2..4); 0 otherwise
     int scene_count;
     vrt_scene *scenes;
     int lut_count;

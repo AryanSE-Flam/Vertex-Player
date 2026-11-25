@@ -27,9 +27,10 @@ void renderer_resize(int width, int height);
 typedef struct renderer_frame {
     bool has_picture;           // false until the first decoded frame has been latched
     const float *tex_matrix;    // SurfaceTexture.getTransformMatrix, column-major 4x4
-    int picture_width;          // visible size from the sequence header
+    int picture_width;          // visible size of the whole coded frame
     int picture_height;
     bool has_alpha;             // stacked colour (top half) over alpha matte (bottom half)
+    bool quad;                  // 2x2 grid of variants; variant 0 (top-left) is drawn
 } renderer_frame;
 
 void renderer_draw(const renderer_frame *frame);

@@ -1,5 +1,6 @@
 #include "player.h"
-#include "h264.h"
+#include "annexb.h"
+#include "ivf.h"
 #include "vertex_log.h"
 #include "vrt.h"
 
@@ -36,11 +37,11 @@ typedef struct player {
 
     // The scene being played (step 1: always the first scene).
     int scene_index;
-    h264_access_unit *units;
+    access_unit *units;
     int unit_count;
     int frames_to_show;     // web rule: up to and including the first frame at end - 1 frame
     int64_t frame_duration_us;
-    h264_sps_info sps;
+    int width, height;      // whole coded picture, visible part (all variants, colour and matte)
 
     ANativeWindow *window;
     AMediaCodec *codec;
@@ -152,24 +153,42 @@ static bool prepare_scene(int scene_index) {
         LOGE("player: scene %d ends at byte %u but the file has only %zu bytes", scene_index, end, p->len);
         return false;
     }
+    vrt_codec codec = p->header.codec;
+    bool ivf = codec == VRT_CODEC_VP9 || codec == VRT_CODEC_AV1;
     free(p->units);
     p->units = NULL;
-    p->unit_count = h264_split_access_units(p->data, begin, end, &p->units);
+    p->unit_count = ivf ? ivf_split_frames(p->data, begin, end, codec == VRT_CODEC_AV1, &p->units)
+                        : annexb_split_access_units(p->data, begin, end, codec == VRT_CODEC_HEVC, &p->units);
     if (p->unit_count <= 0) {
         LOGE("player: no access units found in scene %d bytes [%u, %u)", scene_index, begin, end);
         return false;
     }
-    if (!p->units[0].is_key || p->units[0].offset != begin) {
+    // IVF units start after their 12-byte frame header.
+    if (!p->units[0].is_key || p->units[0].offset != begin + (ivf ? 12 : 0)) {
         LOGE("player: scene %d does not start with a keyframe at its table offset %u", scene_index, begin);
         return false;
     }
 
+    // Picture size: IVF header for VP9/AV1 (read in player_load), sequence header otherwise.
     const uint8_t *sps = NULL;
     uint32_t sps_len = 0;
-    if (!h264_find_nal(p->data, begin, p->units[0].offset + p->units[0].length, 7, &sps, &sps_len) ||
-        !h264_parse_sps(sps, sps_len, &p->sps)) {
-        LOGE("player: scene %d keyframe has no readable sequence parameter set", scene_index);
-        return false;
+    uint32_t key_end = p->units[0].offset + p->units[0].length;
+    if (codec == VRT_CODEC_H264) {
+        h264_sps_info info;
+        if (!annexb_find_nal(p->data, begin, key_end, false, 7, &sps, &sps_len) || !h264_parse_sps(sps, sps_len, &info)) {
+            LOGE("player: scene %d keyframe has no readable sequence parameter set", scene_index);
+            return false;
+        }
+        p->width = info.width;
+        p->height = info.height;
+        LOGI("player: sps profile %d constraints 0x%02x level %d, coded %dx%d",
+             info.profile_idc, info.constraint_flags, info.level_idc, info.coded_width, info.coded_height);
+    } else if (codec == VRT_CODEC_HEVC) {
+        if (!annexb_find_nal(p->data, begin, key_end, true, 33, &sps, &sps_len) ||
+            !hevc_parse_sps_size(sps, sps_len, &p->width, &p->height)) {
+            LOGE("player: scene %d keyframe has no readable HEVC sequence parameter set", scene_index);
+            return false;
+        }
     }
 
     int web_count = vrt_scene_display_frame_count(scene, p->frame_duration_us);
@@ -179,9 +198,8 @@ static bool prepare_scene(int scene_index) {
          scene_index, scene->id, scene->label, scene->start, scene->end, scene->loop, begin, end);
     LOGI("player: scene %d has %d frames in its bytes; web rule shows %d; playing %d",
          scene_index, p->unit_count, web_count, p->frames_to_show);
-    LOGI("player: sps profile %d constraints 0x%02x level %d, visible %dx%d (coded %dx%d), alpha setting %s",
-         p->sps.profile_idc, p->sps.constraint_flags, p->sps.level_idc, p->sps.width, p->sps.height,
-         p->sps.coded_width, p->sps.coded_height, p->has_alpha ? "on" : "off");
+    LOGI("player: codec %s, picture %dx%d, alpha setting %s, quad variants %d (showing variant 0)",
+         vrt_codec_name(codec), p->width, p->height, p->has_alpha ? "on" : "off", p->header.quad_variants);
     return true;
 }
 
@@ -214,12 +232,20 @@ bool player_load(uint8_t *data, size_t len, bool has_alpha) {
     LOGI("player: .vrt version %u, codec %s, alpha bit %d, %d scenes, %d table entries, fps %.3f, %zu bytes",
          p->header.version, vrt_codec_name(p->header.codec), p->header.alpha_flag, p->header.scene_count,
          p->header.lut_count, p->header.fps, len);
-    if (p->header.codec != VRT_CODEC_H264) {
-        LOGE("player: codec %s is not supported yet (step 1 decodes H.264 only)", vrt_codec_name(p->header.codec));
+    if (p->header.alpha_flag) p->has_alpha = true; // same as the web: setting OR header bit
+    if (p->has_alpha && p->header.quad_variants) {
+        // The web player refuses this for files (the alpha bit); the setting must agree.
+        LOGE("player: the alpha setting cannot be used with a quadrant-packed (version 7) file");
         return false;
     }
-    if (p->header.alpha_flag) p->has_alpha = true; // same as the web: setting OR header bit
     p->frame_duration_us = p->header.fps > 0 ? (int64_t)llround(1000000.0 / p->header.fps) : 33333;
+    if (p->header.codec == VRT_CODEC_VP9 || p->header.codec == VRT_CODEC_AV1) {
+        // Like the web player, VP9 and AV1 take the frame time from the IVF header.
+        if (!ivf_read_header(data, len, p->header.stream_offset, &p->width, &p->height, &p->frame_duration_us)) {
+            LOGE("player: no readable IVF header at the stream start %u", p->header.stream_offset);
+            return false;
+        }
+    }
 
     if (!prepare_scene(0)) return false;
     p->loaded = true;
@@ -235,38 +261,65 @@ void player_set_window(ANativeWindow *window) {
     g_player.failed = false;
 }
 
+// Appends the keyframe's NALs of the given types, each with an Annex-B start code, as
+// MediaCodec expects in csd buffers. Returns the new length, or 0 when a type is missing.
+static uint32_t append_parameter_sets(uint8_t *out, uint32_t len, bool hevc, const int *types, int count) {
+    player *p = &g_player;
+    uint32_t key_end = p->units[0].offset + p->units[0].length;
+    for (int i = 0; i < count; i++) {
+        const uint8_t *nal = NULL;
+        uint32_t nal_len = 0;
+        if (!annexb_find_nal(p->data, p->units[0].offset, key_end, hevc, types[i], &nal, &nal_len)) {
+            LOGE("player: keyframe is missing parameter set NAL type %d", types[i]);
+            return 0;
+        }
+        memcpy(out + len, "\0\0\0\1", 4);
+        memcpy(out + len + 4, nal, nal_len);
+        len += 4 + nal_len;
+    }
+    return len;
+}
+
 static bool start_codec(void) {
     player *p = &g_player;
-    const uint8_t *sps = NULL, *pps = NULL;
-    uint32_t sps_len = 0, pps_len = 0;
-    uint32_t key_end = p->units[0].offset + p->units[0].length;
-    if (!h264_find_nal(p->data, p->units[0].offset, key_end, 7, &sps, &sps_len) ||
-        !h264_find_nal(p->data, p->units[0].offset, key_end, 8, &pps, &pps_len)) {
-        LOGE("player: keyframe is missing its sequence or picture parameter set");
-        return false;
-    }
-    // csd-0 / csd-1 are the parameter sets with Annex-B start codes, as MediaCodec expects.
-    uint8_t *csd0 = malloc(sps_len + 4), *csd1 = malloc(pps_len + 4);
-    if (!csd0 || !csd1) { free(csd0); free(csd1); return false; }
-    static const uint8_t start_code[4] = {0, 0, 0, 1};
-    memcpy(csd0, start_code, 4); memcpy(csd0 + 4, sps, sps_len);
-    memcpy(csd1, start_code, 4); memcpy(csd1 + 4, pps, pps_len);
-
+    static const char *mimes[] = {
+        [VRT_CODEC_H264] = "video/avc", [VRT_CODEC_HEVC] = "video/hevc",
+        [VRT_CODEC_VP9] = "video/x-vnd.on2.vp9", [VRT_CODEC_AV1] = "video/av01"};
+    const char *mime = mimes[p->header.codec];
     AMediaFormat *format = AMediaFormat_new();
-    AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, "video/avc");
-    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, p->sps.width);
-    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, p->sps.height);
-    AMediaFormat_setBuffer(format, "csd-0", csd0, sps_len + 4);
-    AMediaFormat_setBuffer(format, "csd-1", csd1, pps_len + 4);
-    free(csd0);
-    free(csd1);
+    AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
+    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, p->width);
+    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, p->height);
 
-    p->codec = AMediaCodec_createDecoderByType("video/avc");
+    // Codec-specific data: H.264 csd-0 = SPS, csd-1 = PPS; HEVC csd-0 = VPS + SPS + PPS.
+    // VP9 and AV1 need none; their keyframe carries everything.
+    if (p->header.codec == VRT_CODEC_H264 || p->header.codec == VRT_CODEC_HEVC) {
+        bool hevc = p->header.codec == VRT_CODEC_HEVC;
+        static const int h264_sps[] = {7}, h264_pps[] = {8}, hevc_sets[] = {32, 33, 34};
+        uint8_t *csd = malloc(p->units[0].length + 16); // parameter sets lie inside the keyframe
+        uint32_t n0 = 0, n1 = 0;
+        if (csd) n0 = hevc ? append_parameter_sets(csd, 0, true, hevc_sets, 3) : append_parameter_sets(csd, 0, false, h264_sps, 1);
+        if (csd && n0 && !hevc) n1 = append_parameter_sets(csd, n0, false, h264_pps, 1);
+        if (!csd || !n0 || (!hevc && !n1)) {
+            free(csd);
+            AMediaFormat_delete(format);
+            return false;
+        }
+        AMediaFormat_setBuffer(format, "csd-0", csd, n0);
+        if (!hevc) AMediaFormat_setBuffer(format, "csd-1", csd + n0, n1 - n0);
+        free(csd);
+    }
+
+    p->codec = AMediaCodec_createDecoderByType(mime);
     if (!p->codec) {
-        LOGE("player: no H.264 decoder available (AMediaCodec_createDecoderByType returned NULL)");
+        LOGE("player: no %s decoder available (AMediaCodec_createDecoderByType returned NULL)", mime);
         AMediaFormat_delete(format);
         return false;
     }
+    char *name = NULL;
+    if (__builtin_available(android 28, *)) AMediaCodec_getName(p->codec, &name);
+    LOGI("player: %s decoder %s", mime, name ? name : "(name needs Android 9)");
+    if (name) AMediaCodec_releaseName(p->codec, name);
     media_status_t st = AMediaCodec_configure(p->codec, format, p->window, NULL, 0);
     LOGI("player: decoder input format %s", AMediaFormat_toString(format));
     AMediaFormat_delete(format);
@@ -298,7 +351,7 @@ static void feed_input(void) {
         }
         size_t capacity = 0;
         uint8_t *buf = AMediaCodec_getInputBuffer(p->codec, (size_t)index, &capacity);
-        const h264_access_unit *au = &p->units[p->next_input];
+        const access_unit *au = &p->units[p->next_input];
         if (!buf || au->length > capacity) {
             LOGE("player: access unit %d (%u bytes) does not fit the input buffer (%zu bytes)",
                  p->next_input, au->length, capacity);
@@ -477,9 +530,10 @@ player_tick_result player_tick(int frames_latched) {
     if (p->frames_released > 0 && !p->summary_logged) p->ticks_while_playing++;
     if (!p->loaded) return result;
 
-    result.picture_width = p->sps.width;
-    result.picture_height = p->sps.height;
+    result.picture_width = p->width;
+    result.picture_height = p->height;
     result.has_alpha = p->has_alpha;
+    result.quad = p->header.quad_variants > 0;
     result.has_picture = p->frames_latched > 0;
 
     if (!p->window || p->failed) return result;

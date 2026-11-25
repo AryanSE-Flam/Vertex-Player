@@ -20,8 +20,11 @@ class MainActivity : AppCompatActivity() {
             insets
         }
         player = findViewById(R.id.player)
+        // Another demo asset can be picked with: adb shell am start -n
+        // com.flam.vertexplayer/.MainActivity --es vrt test_hevc.vrt
+        val asset = intent.getStringExtra("vrt") ?: "test.vrt"
         // test.vrt is stacked colour over an alpha matte; its H.264 header cannot say so.
-        player.playAsset("test.vrt", hasAlpha = true)
+        player.playAsset(asset, hasAlpha = asset == "test.vrt")
     }
 
     override fun onResume() {

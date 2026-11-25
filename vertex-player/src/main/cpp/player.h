@@ -24,6 +24,7 @@ typedef struct player_tick_result {
     int picture_width;
     int picture_height;
     bool has_alpha;
+    bool quad;              // 2x2 grid of variants; variant 0 is shown
 } player_tick_result;
 
 // One draw tick. `frames_latched` is how many decoded frames SurfaceTexture.updateTexImage

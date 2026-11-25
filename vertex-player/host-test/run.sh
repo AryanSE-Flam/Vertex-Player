@@ -7,5 +7,5 @@ SRC="$HERE/../src/main/cpp"
 VRT="${1:-$HERE/../../app/src/main/assets/test.vrt}"
 OUT="${TMPDIR:-/tmp}/vrt_host_test"
 cc -std=c11 -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined -g \
-    -I"$SRC" "$HERE/vrt_host_test.c" "$SRC/vrt.c" "$SRC/json.c" "$SRC/h264.c" -lm -o "$OUT"
+    -I"$SRC" "$HERE/vrt_host_test.c" "$SRC/vrt.c" "$SRC/json.c" "$SRC/annexb.c" "$SRC/ivf.c" -lm -o "$OUT"
 "$OUT" "$VRT"

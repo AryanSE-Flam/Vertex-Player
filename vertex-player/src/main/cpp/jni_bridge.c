@@ -130,11 +130,15 @@ JNI_METHOD(void, nativeDrawFrame)(JNIEnv *env, jclass cls, jfloatArray tex_matri
         .picture_width = tick.picture_width,
         .picture_height = tick.picture_height,
         .has_alpha = tick.has_alpha,
+        .quad = tick.quad,
     });
 
     if (tick.has_picture && !g_summary.first_frame_logged) {
         g_summary.first_frame_logged = true;
         log_summary("first-frame-drawn");
+        // Column-major; the diagonal is the crop scale and column 3 the crop offset.
+        LOGI("SurfaceTexture matrix: sx %.6f sy %.6f tx %.6f ty %.6f (full: %s)", matrix[0], matrix[5],
+             matrix[12], matrix[13], matrix[1] || matrix[4] ? "has rotation terms" : "no rotation terms");
     }
     if (g_summary.load_called_us && !g_summary.delayed_logged &&
         monotonic_us() - g_summary.load_called_us >= SUMMARY_DELAY_US) {

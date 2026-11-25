@@ -75,8 +75,8 @@ vrt_result vrt_parse_header(const uint8_t *data, size_t len, vrt_header *out) {
 
     vrt_header h = {0};
     h.version = read_u32(data + 4);
-    if (h.version != 6) {
-        LOGE("vrt: version %u is not supported by this port (only 6)", h.version);
+    if (h.version != 6 && h.version != 7) {
+        LOGE("vrt: version %u is not supported by this port (only 6 and 7)", h.version);
         return VRT_ERR_UNSUPPORTED;
     }
     if (len < 20) return VRT_NEED_MORE_DATA;
@@ -112,6 +112,17 @@ vrt_result vrt_parse_header(const uint8_t *data, size_t len, vrt_header *out) {
     if (!read_scenes(&h)) {
         vrt_header_free(&h);
         return VRT_ERR_MALFORMED;
+    }
+    if (h.version == 7) {
+        // Same trust boundary as the web player: refuse rather than draw a 4-up mosaic.
+        const json_value *qv = json_get(json_get(h.graph, "quad"), "variants");
+        double v = (qv && qv->type == JSON_NUMBER) ? qv->number : 0.0;
+        if (v != floor(v) || v < 2 || v > 4 || h.alpha_flag || json_get(h.graph, "xstream")) {
+            LOGE("vrt: version 7 needs quad.variants 2..4, no alpha bit and no xstream block");
+            vrt_header_free(&h);
+            return VRT_ERR_MALFORMED;
+        }
+        h.quad_variants = (int)v;
     }
 
     h.lut = calloc(lut_count ? lut_count : 1, sizeof(vrt_lut_entry));
