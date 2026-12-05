@@ -5,8 +5,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// Step 1 player: plays the first scene of a fully loaded .vrt once, then holds its last
-// frame. No sound, taps, rules or streaming yet.
+// Plays a fully loaded .vrt and follows the graph from scene to scene like the web player:
+// loop scenes replay, "complete" edges are followed, and a scene with neither returns to
+// the loop scene. No sound, taps, variables or streaming yet.
 //
 // Everything here runs on the GLSurfaceView render thread, so there is no locking.
 // Decoding is polled once per draw (MediaCodec calls with zero timeout), like the web
@@ -58,6 +59,10 @@ typedef struct player_status {
 } player_status;
 
 player_status player_get_status(void);
+
+// Jumps to a scene by id, recreating the decoder (the web player's public seekToScene).
+// Returns false and logs when the scene is unknown or cannot be prepared.
+bool player_jump_to_scene(const char *scene_id);
 
 void player_release(void);
 

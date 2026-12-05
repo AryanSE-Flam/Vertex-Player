@@ -19,8 +19,9 @@ import javax.microedition.khronos.opengles.GL10
  * Plays a Vertex Flick (.vrt). Add it to a layout like any other view, then call
  * [playAsset] or [playFile]. The hosting activity must forward [onResume] and [onPause].
  *
- * Step 1 of the port: plays the first scene once and holds its last frame. No sound,
- * taps, scene rules or streaming yet.
+ * Follows the Flick's scene graph like the web player: loop scenes replay, "complete" edges
+ * are followed, and a scene with neither returns to the loop scene. No sound, taps,
+ * variables or streaming yet.
  *
  * Only one VertexPlayerView may exist in a process at a time, because sokol_gfx keeps
  * one global state.
@@ -49,6 +50,13 @@ class VertexPlayerView @JvmOverloads constructor(
     /** Plays a .vrt file from storage. See [playAsset] for [hasAlpha]. */
     fun playFile(file: File, hasAlpha: Boolean = false) {
         load("file ${file.path}", hasAlpha) { file.readBytes() }
+    }
+
+    /** Jumps to the scene with this graph id, like the web player's seekToScene. */
+    fun jumpToScene(sceneId: String) {
+        glView.queueEvent {
+            if (!NativeBridge.nativeJumpToScene(sceneId)) Log.e(TAG, "cannot jump to scene $sceneId (see native log)")
+        }
     }
 
     fun onResume() = glView.onResume()

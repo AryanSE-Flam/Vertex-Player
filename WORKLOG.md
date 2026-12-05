@@ -845,3 +845,124 @@ also holds HEVC.
 | test_vp9.vrt | c2.mtk.vp9.decoder | 192 / 192 / 192, 0 | 0 | 7997.1 ms (7958.4 ms) |
 | test_av1.vrt | c2.android.av1-dav1d.decoder | 192 / 192 / 192, 0 | 0 | 7958.8 ms (7958.4 ms) |
 | test.vrt | c2.mtk.avc.decoder | 88 / 88 / 88, 0 | 0 | 2931.7 ms (2900.0 ms) |
+
+## 2026-11-26, entry 11: step 2 (scenes and rules) works on the phone, with a 46 to 168 ms pause at every scene change
+
+The user asked to start step 2 with minimal code. vertex-core-1f reviewed the rules
+against the web code (Vertex-Core 4061206).
+
+### What changed
+
+- `player.c`:
+  - **Starting scene (rule A):** as the web player's `sceneAtTime(0)`, the scene the
+    timeline starts in (one frame of slack), otherwise the loop scene (the first scene with
+    `loop`, else scene 0).
+    - **Known difference:** the web never jumps at startup; it plays linearly from the
+      stream start. Android starts at the chosen scene's table offset and logs a warning
+      when that is not the first frame of the stream. In all five graphs vertex-core-1f
+      could find, scene 0 starts at 0, so they agree.
+  - **End of a scene (rule B), `scene_after_end`:**
+    1. a loop scene replays;
+    2. otherwise, the first `complete` edge out of the scene in array order;
+    3. otherwise, the loop scene if this is not it;
+    4. otherwise, hold the last frame (logged).
+  - **Simplifications until step 3:**
+    - a complete edge with a condition is skipped, with an error in the log;
+    - its actions are not applied (error in the log);
+    - its link is not opened (error in the log). **Known gap:** the web player emits
+      `vertex-cta` and opens that link automatically when the scene ends, before jumping.
+      Close this in step 3.
+    - vertex-core-1f scanned every graph in Vertex-Core (5 graphs, 18 complete edges):
+      none has a condition, actions, a url or a switchChain.
+  - **When rule B fires:** once the last frame to show has reached the texture (released
+    and latched counts equal `frames_to_show`). That is the web's `checkSceneBoundary`
+    moment. When a scene has fewer frames than the web rule needs, as in test.vrt scene 2
+    (924 frames against the rule's 925), it is the last frame there is: the
+    `tryAdvanceAtEof` case. It does not wait for the decoder's end-of-stream signal; on
+    vertex-core-1f's advice, a device that sends it late would otherwise stall every scene
+    change.
+  - **Jumps:**
+    - Soft, for graph transitions (the web's softReset): release every held decoded frame
+      without showing it, then `AMediaCodec_flush`, then feed the new scene from its keyframe.
+    - Hard, for `player_jump_to_scene` (the web's public `seekToScene`): delete and recreate
+      the decoder.
+    - Because rule B waits for the last frame to latch and flush discards everything inside
+      the decoder, no frame of the old scene can appear after a jump.
+    - The pacing clock is anchored when the new keyframe is shown, so frame 1 follows one
+      frame later. **Deliberate improvement over the web**, where with no sound frame 1 can
+      follow the keyframe on the very next animation tick (vertex-core-1f, from reading
+      `onFrame`; not observed in a browser).
+    - Timestamps restart at 0 per scene. vertex-core-1f notes that steps 3 and 4 will need
+      absolute times (`scene.start` plus n frames) for hotspot timing and for restarting
+      the sound.
+  - The screen keeps showing the last frame across jumps (`shown_any`), instead of going
+    black until the new scene's first frame.
+  - Per-scene counters moved into `reset_scene_playback()`, shared by `stop_codec()` and
+    the soft jump.
+  - New log line: "scene X first frame on screen N ms after the jump".
+- JNI `nativeJumpToScene`, `VertexPlayerView.jumpToScene(id)`, and the demo option
+  `--es scene <id>`. This is needed for testing, because the only way out of test.vrt's
+  loop scene is a tap.
+
+### Tested on the phone (Galaxy A15, the same as entries 4 to 10)
+
+- Build clean, with no warnings.
+- **test.vrt from the start, 14 s:** scene `aaa` looped 4 times. Each pass fed, released and
+  latched 88 frames, with 0 dropped, 0 late, and 2936.6 to 2981.1 ms against the ideal
+  2900.0 ms. The first frame of each new pass reached the screen 46.0, 92.1, 104.6 and
+  117.9 ms after the jump. Frame 1 after one jump was 43.6 ms late: the decoder handed it
+  over late.
+- **test.vrt with `--es scene aad`, 44 s:**
+  1. hard jump `aaa` → `aad`: first frame 158.1 ms after the jump;
+  2. `aad`: 44 frames, 1491.4 ms (ideal 1433.3), 1 late frame;
+  3. soft jump `aad` → `aab` through its complete edge: 117.2 ms;
+  4. `aab`: all 924 frames, 0 dropped, 0 late, 31620.0 ms (ideal 30766.4 ms, 2.8% slow);
+     it left through the short-scene path;
+  5. soft jump `aab` → `aaa` through its complete edge: 85.5 ms;
+  6. `aaa` looped 3 more times: 2960.1, 2985.0 and 3013.4 ms, with jumps of 101.6, 101.8
+     and 126.1 ms.
+- **HEVC, VP9 and AV1 (one looping scene each), 19 s each:** 2 passes each, every one 192
+  frames with 0 dropped and 0 late, 7961.3 to 7993.6 ms against 7958.4 ms. The jump to the
+  next pass took: HEVC 138.8 and 117.0 ms; VP9 126.7 and 127.0 ms; AV1 (software decoder)
+  71.2 and 78.3 ms.
+- **Screenshots** (in a separate run, because a screenshot disturbs timing): mid-`aab` and
+  `aaa` after returning both look clean by eye. The alpha matte is correct in `aab`, with
+  no corruption and nothing from another scene. Not measured against reference frames.
+
+### The pause at every scene change
+
+- At every jump, the old scene's last frame stays on screen until the new keyframe is
+  decoded: **46 to 168 ms**, which is 1.5 to 5 frame times at 30 fps. This was the risk
+  named before starting.
+- The web hides it by drawing a cached picture of the new scene, made from the
+  preview-picture bundle, at the moment of the jump. Android does not have that yet.
+- Possible fixes, not made, for the user to decide:
+  1. decode the bundle's picture for each scene once at load, and show it during the jump
+     (web parity);
+  2. other approaches, such as a second decoder, which are more code.
+- I have not judged by eye whether the pause is noticeable on the phone.
+
+### Still open
+
+- The jump pause above.
+- Absolute times for steps 3 and 4.
+- A time-based backstop like the web's 1.5 s no-progress watchdog (step 7).
+- Conditions, actions and links on complete edges (step 3).
+
+## 2026-11-26, entry 12: how the web hides the jump pause (from vertex-core-1f), no code change
+
+- The web's per-scene thumbnail is decoded from the preview-picture bundle. For version 6
+  and 7 files that happens only after the whole file has downloaded, asynchronously, on a
+  separate software-preferred decoder. Before that, jumps on the web show the same pause
+  measured in entry 11.
+- The bundle entries are byte-identical to each scene's keyframe in the stream
+  (vertex-core-1f compared all four assets).
+- **Anomaly reported by vertex-core-1f:** test_hevc.vrt's single bundle entry is 487,502
+  bytes, the whole stream [740, 488242), not one keyframe. This looks like an oven
+  packaging bug on the HEVC path. Bundle lengths should not be trusted.
+- If the pause is to be hidden on Android, vertex-core-1f recommends decoding each scene's
+  first access unit from the stream rather than the bundle. Costs to weigh:
+  - one RGBA texture per scene: about 12 MB for test.vrt, and about 80 MB for a
+    1080 × 1920 file with 10 scenes, unless only the reachable scenes are kept;
+  - a second decoder instance at load, released afterwards.
+- Waiting for the user's decision.

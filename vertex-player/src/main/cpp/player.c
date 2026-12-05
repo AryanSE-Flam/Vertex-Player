@@ -35,8 +35,11 @@ typedef struct player {
     vrt_header header;
     bool loaded;
 
-    // The scene being played (step 1: always the first scene).
+    // The scene being played, and the graph's loop scene (first scene with loop, else 0).
     int scene_index;
+    int loop_scene;
+    bool shown_any;         // a frame has reached the texture since this file was loaded
+    int64_t t_jump;         // when the last jump to another scene (or the same one) started
     access_unit *units;
     int unit_count;
     int frames_to_show;     // web rule: up to and including the first frame at end - 1 frame
@@ -103,12 +106,8 @@ static int64_t now_us(void) {
     return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
-static void stop_codec(void) {
-    if (g_player.codec) {
-        AMediaCodec_stop(g_player.codec);
-        AMediaCodec_delete(g_player.codec);
-        g_player.codec = NULL;
-    }
+// Per-scene feeding and pacing state; the decoder itself is left alone.
+static void reset_scene_playback(void) {
     g_player.next_input = 0;
     g_player.input_eos_sent = false;
     g_player.output_eos_seen = false;
@@ -124,21 +123,30 @@ static void stop_codec(void) {
     g_player.dropped_frames = 0;
     g_player.summary_logged = false;
     g_player.latch_timeouts = 0;
-    g_player.format_seen = false;
     g_player.ticks_while_playing = 0;
     g_player.reanchors_late = 0;
     g_player.reanchors_fast = 0;
     g_player.late_decoder = 0;
     g_player.late_latch_wait = 0;
     g_player.late_other = 0;
-    g_player.t_codec_configured = 0;
-    g_player.t_codec_started = 0;
     g_player.t_first_input = 0;
     g_player.t_first_output = 0;
     g_player.first_release_us = 0;
     g_player.t_first_latch = 0;
     g_player.latch_delay_total_us = 0;
     g_player.latch_delay_max_us = 0;
+}
+
+static void stop_codec(void) {
+    if (g_player.codec) {
+        AMediaCodec_stop(g_player.codec);
+        AMediaCodec_delete(g_player.codec);
+        g_player.codec = NULL;
+    }
+    reset_scene_playback();
+    g_player.format_seen = false;
+    g_player.t_codec_configured = 0;
+    g_player.t_codec_started = 0;
 }
 
 static bool prepare_scene(int scene_index) {
@@ -215,6 +223,79 @@ static void unload_file(void) {
     g_player.len = 0;
     g_player.loaded = false;
     g_player.failed = false;
+    g_player.shown_any = false;
+    g_player.t_jump = 0;
+}
+
+static int scene_index_of(const char *id) {
+    for (int i = 0; i < g_player.header.scene_count; i++) {
+        if (strcmp(g_player.header.scenes[i].id, id) == 0) return i;
+    }
+    return -1;
+}
+
+static const char *json_string_or(const json_value *v, const char *fallback) {
+    return (v && v->type == JSON_STRING) ? v->string : fallback;
+}
+
+// The web player's end-of-scene decision (checkSceneBoundary and tryAdvanceAtEof):
+// a loop scene replays; otherwise the first "complete" edge out of the scene; otherwise
+// the loop scene; otherwise -1 (hold the last frame).
+// Until step 3 (variables and links): an edge with a condition is skipped, and its actions
+// and link are not carried out. All three are logged so they cannot go unnoticed.
+static int scene_after_end(void) {
+    player *p = &g_player;
+    const vrt_scene *scene = &p->header.scenes[p->scene_index];
+    if (scene->loop) return p->scene_index;
+    const json_value *edges = json_get(p->header.graph, "edges");
+    for (int i = 0; edges && edges->type == JSON_ARRAY && i < edges->count; i++) {
+        const json_value *e = json_at(edges, i);
+        if (strcmp(json_string_or(json_get(e, "from"), ""), scene->id) != 0 ||
+            strcmp(json_string_or(json_get(json_get(e, "trigger"), "type"), ""), "complete") != 0) continue;
+        if (json_get(e, "condition")) {
+            LOGE("player: complete edge %d from %s has a condition; conditions need variables (step 3), "
+                 "so this edge is skipped", i, scene->id);
+            continue;
+        }
+        if (json_get(e, "actions")) LOGE("player: complete edge %d: its actions are not applied yet (step 3)", i);
+        if (json_get(e, "url")) LOGE("player: complete edge %d: its link %s is not opened yet (step 3)",
+                                     i, json_string_or(json_get(e, "url"), "?"));
+        const char *to = json_string_or(json_get(e, "to"), "");
+        int next = scene_index_of(to);
+        if (next < 0) {
+            LOGE("player: complete edge %d leads to scene \"%s\", which is not in the graph", i, to);
+            return -1; // the web player's seek also stops on an unknown scene
+        }
+        return next;
+    }
+    return p->loop_scene != p->scene_index ? p->loop_scene : -1;
+}
+
+// Restarts decoding at a scene's keyframe. A soft jump (graph transitions) flushes the
+// decoder, as the web player's softReset; a hard jump (requested from outside) recreates
+// it, as its resetBackend. Decoded frames of the old scene are dropped without being shown.
+static void jump_to_scene(int index, bool hard) {
+    player *p = &g_player;
+    LOGI("player: %s jump from scene %s to scene %s", hard ? "hard" : "soft",
+         p->header.scenes[p->scene_index].id, p->header.scenes[index].id);
+    p->t_jump = now_us();
+    if (!prepare_scene(index)) {
+        p->failed = true;
+        return;
+    }
+    if (hard || !p->codec) {
+        stop_codec(); // the next tick creates a new decoder
+        return;
+    }
+    for (int i = 0; i < p->held_count; i++) AMediaCodec_releaseOutputBuffer(p->codec, (size_t)p->held[i].index, false);
+    p->held_count = 0;
+    media_status_t st = AMediaCodec_flush(p->codec);
+    if (st != AMEDIA_OK) {
+        LOGE("player: AMediaCodec_flush failed with %d; recreating the decoder", (int)st);
+        stop_codec();
+        return;
+    }
+    reset_scene_playback();
 }
 
 bool player_load(uint8_t *data, size_t len, bool has_alpha) {
@@ -247,7 +328,25 @@ bool player_load(uint8_t *data, size_t len, bool has_alpha) {
         }
     }
 
-    if (!prepare_scene(0)) return false;
+    // Starting scene, as the web player's sceneAtTime(0): the scene the timeline starts in
+    // (one frame of slack before its start), otherwise the loop scene.
+    p->loop_scene = 0;
+    for (int i = p->header.scene_count - 1; i >= 0; i--) {
+        if (p->header.scenes[i].loop) p->loop_scene = i;
+    }
+    int start = p->loop_scene;
+    double slack = (double)p->frame_duration_us / 1000000.0;
+    for (int i = 0; i < p->header.scene_count; i++) {
+        if (0.0 >= p->header.scenes[i].start - slack && 0.0 < p->header.scenes[i].end) { start = i; break; }
+    }
+    uint32_t begin = 0, end = 0;
+    bool ivf = p->header.codec == VRT_CODEC_VP9 || p->header.codec == VRT_CODEC_AV1;
+    uint32_t first_frame = p->header.stream_offset + (ivf ? 32 : 0); // after the IVF file header
+    if (vrt_scene_byte_range(&p->header, start, &begin, &end) && begin != first_frame) {
+        LOGW("player: starting scene %d begins at byte %u, not at the stream start %u; the web player "
+             "plays linearly from the stream start here", start, begin, p->header.stream_offset);
+    }
+    if (!prepare_scene(start)) return false;
     p->loaded = true;
     p->load_time_us = now_us();
     return true;
@@ -488,15 +587,19 @@ static void release_due_frame(void) {
     if (k == 0) LOGI("player: first frame released to the surface");
 }
 
-static void log_summary_once(void) {
+// Returns true once, when the scene's last frame to show has reached the texture. That is
+// the web player's boundary moment (checkSceneBoundary); when the scene has fewer frames
+// than its rule (tryAdvanceAtEof) it is the last frame there is. The decoder's
+// end-of-stream signal is not waited for, since some devices send it late.
+static bool log_summary_once(void) {
     player *p = &g_player;
-    if (p->summary_logged || !p->output_eos_seen || p->held_count > 0) return;
-    if (p->frames_latched < p->frames_released) return;
+    if (p->summary_logged || p->frames_released < p->frames_to_show) return false;
+    if (p->frames_latched < p->frames_released) return false;
     p->summary_logged = true;
     double span_ms = (double)(p->last_release_us - p->first_release_us) / 1000.0;
     double expected_ms = (double)(p->frames_released - 1) * (double)p->frame_duration_us / 1000.0;
     LOGI("player: scene %d done: fed %d, released %d, latched %d, dropped %d, late %d (max %lld us), "
-         "first-to-last release %.1f ms (ideal %.1f ms). Holding the last frame.",
+         "first-to-last release %.1f ms (ideal %.1f ms).",
          p->scene_index, p->next_input, p->frames_released, p->frames_latched, p->dropped_frames,
          p->late_frames, (long long)p->max_late_us, span_ms, expected_ms);
     LOGI("player: pacing: %d draw ticks while playing (average %.1f ms per tick), release-to-latch "
@@ -510,6 +613,7 @@ static void log_summary_once(void) {
     if (p->frames_released != p->frames_to_show) {
         LOGE("player: expected to show %d frames but released %d", p->frames_to_show, p->frames_released);
     }
+    return true;
 }
 
 player_tick_result player_tick(int frames_latched) {
@@ -520,7 +624,14 @@ player_tick_result player_tick(int frames_latched) {
         LOGW("player: %d frames arrived at the texture in one tick; %d were never drawn",
              frames_latched, frames_latched - 1);
     }
-    if (frames_latched > 0 && !p->t_first_latch) p->t_first_latch = now_us();
+    if (frames_latched > 0 && !p->t_first_latch) {
+        p->t_first_latch = now_us();
+        if (p->t_jump) {
+            LOGI("player: scene %s first frame on screen %.1f ms after the jump",
+                 p->header.scenes[p->scene_index].id, (double)(p->t_first_latch - p->t_jump) / 1000.0);
+        }
+    }
+    if (frames_latched > 0) p->shown_any = true;
     if (frames_latched > 0 && p->waiting_for_latch_since_us > 0) {
         int64_t delay = now_us() - p->waiting_for_latch_since_us;
         p->latch_delay_total_us += delay;
@@ -534,7 +645,7 @@ player_tick_result player_tick(int frames_latched) {
     result.picture_height = p->height;
     result.has_alpha = p->has_alpha;
     result.quad = p->header.quad_variants > 0;
-    result.has_picture = p->frames_latched > 0;
+    result.has_picture = p->shown_any; // the texture keeps the last frame across jumps
 
     if (!p->window || p->failed) return result;
     if (!p->codec && !start_codec()) {
@@ -546,8 +657,24 @@ player_tick_result player_tick(int frames_latched) {
     drain_output();
     if (p->failed) return result;
     release_due_frame();
-    log_summary_once();
+    if (log_summary_once()) {
+        int next = scene_after_end();
+        if (next >= 0) jump_to_scene(next, false);
+        else LOGI("player: scene %s ended with nowhere to go; holding its last frame",
+                  p->header.scenes[p->scene_index].id);
+    }
     return result;
+}
+
+bool player_jump_to_scene(const char *scene_id) {
+    if (!g_player.loaded) return false;
+    int index = scene_index_of(scene_id);
+    if (index < 0) {
+        LOGE("player: cannot jump to scene \"%s\": not in the graph", scene_id);
+        return false;
+    }
+    jump_to_scene(index, true);
+    return !g_player.failed;
 }
 
 player_status player_get_status(void) {

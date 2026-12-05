@@ -147,6 +147,14 @@ JNI_METHOD(void, nativeDrawFrame)(JNIEnv *env, jclass cls, jfloatArray tex_matri
     }
 }
 
+JNI_METHOD(jboolean, nativeJumpToScene)(JNIEnv *env, jclass cls, jstring scene_id) {
+    const char *id = (*env)->GetStringUTFChars(env, scene_id, NULL);
+    if (!id) return JNI_FALSE;
+    bool ok = player_jump_to_scene(id);
+    (*env)->ReleaseStringUTFChars(env, scene_id, id);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
 JNI_METHOD(void, nativeRelease)(JNIEnv *env, jclass cls) {
     player_release();
     renderer_shutdown();

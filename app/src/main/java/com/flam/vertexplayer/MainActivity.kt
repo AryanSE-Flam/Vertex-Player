@@ -25,6 +25,8 @@ class MainActivity : AppCompatActivity() {
         val asset = intent.getStringExtra("vrt") ?: "test.vrt"
         // test.vrt is stacked colour over an alpha matte; its H.264 header cannot say so.
         player.playAsset(asset, hasAlpha = asset == "test.vrt")
+        // Until taps exist, other scenes can be reached for testing with --es scene <id>.
+        intent.getStringExtra("scene")?.let { player.jumpToScene(it) }
     }
 
     override fun onResume() {

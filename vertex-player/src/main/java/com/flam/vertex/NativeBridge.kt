@@ -34,5 +34,8 @@ internal object NativeBridge {
     /** One draw tick: pumps the decoder and draws. [framesLatched] is 0 or 1. */
     @JvmStatic external fun nativeDrawFrame(texMatrix: FloatArray, framesLatched: Int)
 
+    /** Jumps to a scene by its graph id. Returns false when it is unknown (see logcat). */
+    @JvmStatic external fun nativeJumpToScene(sceneId: String): Boolean
+
     @JvmStatic external fun nativeRelease()
 }
